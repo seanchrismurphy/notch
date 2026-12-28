@@ -81,7 +81,7 @@ class MainActivity : Activity() {
         tabs = LinearLayout(this).apply { setPadding(px(8), px(6), px(8), px(6)); setBackgroundColor(card) }
         body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(16), px(12), px(16), px(32)) }
         scroll = ScrollView(this).apply { addView(body); isFillViewport = true }
-        bar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(px(16), px(6), px(8), px(6)); setBackgroundColor(card) }
+        bar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(px(16), px(8), px(8), px(4)); setBackgroundColor(card) }
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f)); root.addView(bar); root.addView(tabs)
         root.setOnApplyWindowInsetsListener { v, i ->
             val s = i.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime() or WindowInsets.Type.displayCutout())
@@ -148,14 +148,24 @@ class MainActivity : Activity() {
         bar.visibility = if (d == null || d.fixed || picking != null) View.GONE else View.VISIBLE
         if (d == null || d.fixed) return
         if (!d.started) { bar.addView(button("Start workout", true) { startClock(d); draw(true) }, LinearLayout.LayoutParams(-1, px(56)).apply { marginEnd = px(8) }); return }
-        clock = text("", 20, bold = true).apply { fontFeatureSettings = "tnum"; gravity = Gravity.CENTER_VERTICAL; contentDescription = "Workout clock"; tap { picking = null; tab = 0; draw(true) } }
-        bar.addView(clock, LinearLayout.LayoutParams(0, px(48), 1f))
-        if (store.restEnd > 0) {
-            rest = text("", 16, accent, true).apply { fontFeatureSettings = "tnum"; setPadding(0, 0, px(8), 0) }
-            bar.addView(rest)
-            fun small(s: String, about: String, f: () -> Unit) = bar.addView(link(s) { f() }.apply { gravity = Gravity.CENTER; minWidth = px(48); setPadding(px(6), 0, px(6), 0); contentDescription = about })
-            if (store.restEnd > System.currentTimeMillis()) { small("−30", "30 seconds less rest") { moveRest(-30) }; small("+30", "30 seconds more rest") { moveRest(30) } }
-            small(if (store.restEnd > System.currentTimeMillis()) "Skip" else "OK", "Stop the rest timer") { Timers.stopRest(this); drawBar() }
+        val resting = store.restEnd > System.currentTimeMillis(); val over = store.restEnd > 0 && !resting
+        /** A rounded box with a small label over a time. */
+        fun timer(label: String, back: Int, front: Int, faint: Int): Pair<LinearLayout, TextView> {
+            val time = text("", 19, front, true).apply { fontFeatureSettings = "tnum"; isSingleLine = true }
+            val words = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL; addView(text(label, 12, faint)); addView(time) }
+            val box = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = ripple(back); setPadding(px(14), px(6), px(4), px(6)); addView(words, LinearLayout.LayoutParams(0, -2, 1f)) }
+            return box to time
+        }
+        val (clockBox, clockTime) = timer("Workout", field, ink, soft); clock = clockTime
+        clockBox.tap { picking = null; tab = 0; draw(true) }
+        bar.addView(clockBox, LinearLayout.LayoutParams(0, px(60), 1f).apply { marginEnd = px(8) })
+        if (resting || over) {
+            val front = if (over) onAccent else accent
+            val (restBox, restTime) = timer("Rest", if (over) accent else c("#E0E6FD", "#2A3357"), front, if (over) onAccent else soft); rest = restTime
+            fun small(s: String, about: String, f: () -> Unit) = restBox.addView(link(s, front) { f() }.apply { gravity = Gravity.CENTER; minWidth = px(44); setPadding(px(4), 0, px(4), 0); contentDescription = about })
+            if (resting) { small("−30", "30 seconds less rest") { moveRest(-30) }; small("+30", "30 seconds more rest") { moveRest(30) } }
+            small(if (resting) "Skip" else "OK", "Stop the rest timer") { Timers.stopRest(this); drawBar() }
+            bar.addView(restBox, LinearLayout.LayoutParams(0, px(60), 2f).apply { marginEnd = px(8) })
         }
         paintBar()
     }
@@ -168,7 +178,7 @@ class MainActivity : Activity() {
         clock?.text = Timers.clock(now - Timers.millis(d.start))
         val left = store.restEnd - now; val on = left > 0
         if (on != restWasOn) { restWasOn = on; if (rest != null) { drawBar(); return } }
-        rest?.text = if (on) "Rest ${Timers.clock(left + 999)}" else "Rest over"
+        rest?.text = if (on) Timers.clock(left + 999) else "Over"
     }
     private fun moveRest(seconds: Int) {
         val end = store.restEnd + seconds * 1000L

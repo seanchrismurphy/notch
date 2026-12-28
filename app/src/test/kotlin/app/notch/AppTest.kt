@@ -110,16 +110,25 @@ class AppTest {
     }
     @Test fun `ticking starts the clock and the rest timer, and keeps the screen on`() {
         history(2); launch(); tap("Open weekly workout"); tick("Back squat set 1"); ShadowLooper.idleMainLooper()
-        assertTrue(store.loadDraft()!!.running); assertTrue(store.restEnd > System.currentTimeMillis() + 110_000); assertTrue(has("Rest 2:00") || has("Rest 1:5")); shot("rest")
+        assertTrue(store.loadDraft()!!.running); assertTrue(store.restEnd > System.currentTimeMillis() + 110_000); assertTrue(has("2:00") || has("1:5")); shot("rest")
         assertTrue(a.get().window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0)
         val alarm = shadowOf(app.getSystemService(android.app.AlarmManager::class.java)).scheduledAlarms.single(); assertEquals(store.restEnd, alarm.triggerAtMs)
         Timers.restOver(app); assertTrue(shadowOf(app.getSystemService(android.os.VibratorManager::class.java).defaultVibrator).isVibrating)
         tap("+30"); assertTrue(store.restEnd > System.currentTimeMillis() + 140_000)
-        tap("Skip"); assertEquals(0L, store.restEnd); assertFalse(has("Rest "))
+        tap("Skip"); assertEquals(0L, store.restEnd); assertFalse(has("Skip"))
         shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS); tick("Back squat set 2"); a.pause(); Timers.restOver(app)
         assertEquals(1, shadowOf(app.getSystemService(android.app.NotificationManager::class.java)).size())
         a.resume(); assertEquals(0, shadowOf(app.getSystemService(android.app.NotificationManager::class.java)).size())
     }
+    private fun timers(name: String) {
+        history(2); launch(); tap("Open weekly workout"); tick("Back squat set 1"); a.pause()
+        store.loadDraft()!!.let { it.start = it.start.minusMinutes(62); store.saveDraft(it) }; launch(); shot(name)
+        store.restEnd = System.currentTimeMillis() - 1000; a.pause(); launch(); shot("$name-over")
+        // Nothing is squeezed out at the S24's width, even past an hour.
+        for (t in views().filterIsInstance<TextView>().filter { it.text.startsWith("1:0") || it.text == "Over" }) assertTrue(t.layout.getLineWidth(0) <= t.width)
+    }
+    @Test @Config(qualifiers = "w360dp-h780dp-xhdpi") fun `timers fit their boxes`() = timers("timers")
+    @Test @Config(qualifiers = "w360dp-h780dp-night-xhdpi") fun `timers fit their boxes at night`() = timers("timers-night")
     private fun leave(tickOne: Boolean) {
         launch(); tap("Open weekly workout"); tap("Start workout"); type("Back squat set 1 weight", "60"); type("Back squat set 1 reps", "8"); type("Back squat set 2 reps", "7")
         if (tickOne) tick("Back squat set 1")
