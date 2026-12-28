@@ -16,6 +16,7 @@ class Store private constructor(private val app: Context) {
     private val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
     private val file = File(app.filesDir, "workouts.csv")
     private val draftFile = File(app.filesDir, "draft.json")
+    private val closedFile = File(app.filesDir, "closed.json")
 
     @get:Synchronized var workouts: List<Workout> = if (file.exists()) Csv.read(String(AtomicFile(file).readFully())) else emptyList()
         private set
@@ -26,8 +27,8 @@ class Store private constructor(private val app: Context) {
     }
     @Synchronized fun csv() = Csv.write(workouts)
     @Synchronized private fun replaceAll(new: List<Workout>) { write(file, Csv.write(new)); workouts = new.sortedBy { it.start }; unsaved = true }
-    @Synchronized fun save(w: Workout) = replaceAll(workouts.filter { it.id != w.id } + w)
-    @Synchronized fun delete(id: String) = replaceAll(workouts.filter { it.id != id })
+    @Synchronized fun save(w: Workout) { replaceAll(workouts.filter { it.id != w.id } + w); forgetClosed(w.id) }
+    @Synchronized fun delete(id: String) { replaceAll(workouts.filter { it.id != id }); forgetClosed(id) }
     /** Adds workouts this phone doesn't have. Used when linking a file that already has history in it. */
     @Synchronized fun merge(other: List<Workout>): Int {
         val new = other.filter { o -> workouts.none { it.id == o.id } }
@@ -49,17 +50,38 @@ class Store private constructor(private val app: Context) {
 
     // --- Workout in progress ---
     fun saveDraft(d: Draft?) {
-        if (d == null) { AtomicFile(draftFile).delete(); return }
-        write(draftFile, JSONObject().put("id", d.id).put("start", d.start.toString()).put("weekly", d.weekly).put("body", d.bodyweight)
-            .put("items", JSONArray(d.items.map { i -> JSONObject().put("name", i.name).put("planned", i.planned)
-                .put("sets", JSONArray(i.sets.map { JSONObject().put("w", it.weight).put("r", it.reps).put("done", it.done).put("edited", it.weightEdited) })) })).toString())
+        if (d == null) { AtomicFile(draftFile).delete(); restEnd = 0; return }
+        activeAt = System.currentTimeMillis(); put(draftFile, d)
     }
-    fun loadDraft(): Draft? {
-        if (!draftFile.exists()) return null
-        val j = JSONObject(String(AtomicFile(draftFile).readFully()))
+    val hasDraft get() = draftFile.exists()
+    /** When the workout in progress was last touched. */
+    var activeAt: Long get() = prefs.getLong("activeAt", 0).takeIf { it > 0 } ?: draftFile.lastModified(); set(v) = prefs.edit().putLong("activeAt", v).apply()
+    fun loadDraft(): Draft? = read(draftFile)
+
+    /** A workout that closed by itself, as it was, so that sets typed but not ticked can still be recovered. */
+    var closed: Draft? get() = read(closedFile); set(v) = if (v == null) AtomicFile(closedFile).delete() else put(closedFile, v)
+    private fun forgetClosed(id: String) { if (closed?.id == id) closed = null }
+
+    // --- Rest timer ---
+    /** Seconds of rest after a ticked set. 0 turns the timer off. */
+    var restSeconds: Int get() = prefs.getInt("restSeconds", 120); set(v) = prefs.edit().putInt("restSeconds", v).apply()
+    /** When the current rest ends, or 0. */
+    var restEnd: Long get() = prefs.getLong("restEnd", 0); set(v) = prefs.edit().putLong("restEnd", v).apply()
+
+    private fun put(f: File, d: Draft) {
+        write(f, JSONObject().put("id", d.id).put("start", d.start.toString()).put("weekly", d.weekly).put("body", d.bodyweight)
+            .put("started", d.started).put("fixed", d.fixed).putOpt("minutes", d.minutes).putOpt("tick", d.lastTick?.toString())
+            .put("items", JSONArray(d.items.map { i -> JSONObject().put("name", i.name).put("planned", i.planned).put("note", i.note).put("noteEdited", i.noteEdited)
+                .put("sets", JSONArray(i.sets.map { JSONObject().put("w", it.weight).put("r", it.reps).put("done", it.done).put("edited", it.weightEdited).put("repsEdited", it.repsEdited) })) })).toString())
+    }
+    private fun read(f: File): Draft? {
+        if (!f.exists()) return null
+        val j = JSONObject(String(AtomicFile(f).readFully()))
         return Draft(j.getString("id"), LocalDateTime.parse(j.getString("start")), j.getBoolean("weekly"), j.getString("body"),
             j.getJSONArray("items").objects().map { i -> DraftItem(i.getString("name"), i.getBoolean("planned"),
-                i.getJSONArray("sets").objects().map { DraftSet(it.getString("w"), it.getString("r"), it.getBoolean("done"), it.optBoolean("edited")) }.toMutableList()) }.toMutableList())
+                i.getJSONArray("sets").objects().map { DraftSet(it.getString("w"), it.getString("r"), it.getBoolean("done"), it.optBoolean("edited"), it.optBoolean("repsEdited")) }.toMutableList(), i.optString("note"), i.optBoolean("noteEdited")) }.toMutableList(),
+            // Drafts from version 0.1 have none of these. Their clock had started when they were opened.
+            j.optBoolean("started", true), j.optBoolean("fixed", workouts.any { it.id == j.getString("id") }), if (j.has("minutes")) j.getInt("minutes") else null, if (j.has("tick")) LocalDateTime.parse(j.getString("tick")) else null)
     }
 }
 

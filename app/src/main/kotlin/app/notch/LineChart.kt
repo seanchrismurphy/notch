@@ -19,7 +19,7 @@ data class Point(val date: LocalDate, val value: Double, val about: String)
 
 /** One line. Every chart on the page gets the same date range, so they can be read against each other. */
 @SuppressLint("ViewConstructor")
-class LineChart(c: Context, private val points: List<Point>, private val from: LocalDate, to: LocalDate, private val line: Int, private val surface: Int, private val label: Int, private val grid: Int, private val picked: (Point) -> Unit) : View(c) {
+class LineChart(c: Context, private val points: List<Point>, private val from: LocalDate, to: LocalDate, private val line: Int, private val surface: Int, private val label: Int, private val grid: Int, private val smallest: Double, private val picked: (Point) -> Unit) : View(c) {
     private val d = resources.displayMetrics.density
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val days = ChronoUnit.DAYS.between(from, to).coerceAtLeast(1).toFloat()
@@ -29,10 +29,10 @@ class LineChart(c: Context, private val points: List<Point>, private val from: L
     private val ends = from.format(dates) to to.format(dates)
 
     init {
-        // At least 5 kg tall, so that a small wobble doesn't look like a cliff.
+        // At least 5 kg (or 4 reps) tall, so that a small wobble doesn't look like a cliff.
         var a = points.minOf { it.value }; var b = points.maxOf { it.value }
-        if (b - a < 5) { val mid = (a + b) / 2; a = mid - 2.5; b = mid + 2.5 }
-        step = listOf(2.5, 5.0, 10.0, 20.0, 50.0, 100.0).firstOrNull { (b - a) / it <= 3 } ?: 200.0
+        if (b - a < 2 * smallest) { val mid = (a + b) / 2; a = mid - smallest; b = mid + smallest }
+        step = listOf(smallest, 5.0, 10.0, 20.0, 50.0, 100.0).firstOrNull { (b - a) / it <= 3 } ?: 200.0
         low = floor(a / step) * step; high = ceil(b / step) * step
     }
     private val left get() = 44 * d
