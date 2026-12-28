@@ -123,6 +123,9 @@ class AppTest {
     private fun timers(name: String) {
         history(2); launch(); tap("Open weekly workout"); tick("Back squat set 1"); a.pause()
         store.loadDraft()!!.let { it.start = it.start.minusMinutes(62); store.saveDraft(it) }; launch(); shot(name)
+        fun middle(v: TextView): Float { val at = IntArray(2); v.getLocationInWindow(at); return at[1] + v.totalPaddingTop + v.layout.height / 2f }
+        val time = views().filterIsInstance<TextView>().first { it.text.toString() == "2:00" || it.text.startsWith("1:5") }
+        for (b in listOf("−30", "+30", "Skip")) assertEquals(b, middle(time), middle(views().filterIsInstance<TextView>().first { it.text.toString() == b }), 2f)
         store.restEnd = System.currentTimeMillis() - 1000; a.pause(); launch(); shot("$name-over")
         // Nothing is squeezed out at the S24's width, even past an hour.
         for (t in views().filterIsInstance<TextView>().filter { it.text.startsWith("1:0") || it.text == "Over" }) assertTrue(t.layout.getLineWidth(0) <= t.width)

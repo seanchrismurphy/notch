@@ -162,7 +162,9 @@ class MainActivity : Activity() {
         if (resting || over) {
             val front = if (over) onAccent else accent
             val (restBox, restTime) = timer("Rest", if (over) accent else c("#E0E6FD", "#2A3357"), front, if (over) onAccent else soft); rest = restTime
-            fun small(s: String, about: String, f: () -> Unit) = restBox.addView(link(s, front) { f() }.apply { gravity = Gravity.CENTER; minWidth = px(44); setPadding(px(4), 0, px(4), 0); contentDescription = about })
+            // Pushed down by the height of the label, which centres them on the time and not on the whole box.
+            val drop = (restBox.getChildAt(0) as ViewGroup).getChildAt(0).run { measure(0, 0); measuredHeight }
+            fun small(s: String, about: String, f: () -> Unit) = restBox.addView(link(s, front) { f() }.apply { gravity = Gravity.CENTER; minWidth = px(44); setPadding(px(4), drop, px(4), 0); contentDescription = about }, LinearLayout.LayoutParams(-2, -1))
             if (resting) { small("−30", "30 seconds less rest") { moveRest(-30) }; small("+30", "30 seconds more rest") { moveRest(30) } }
             small(if (resting) "Skip" else "OK", "Stop the rest timer") { Timers.stopRest(this); drawBar() }
             bar.addView(restBox, LinearLayout.LayoutParams(0, px(60), 2f).apply { marginEnd = px(8) })
