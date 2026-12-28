@@ -1,8 +1,12 @@
 package app.notch
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.DatePickerDialog
+import android.app.TimePickerDialog
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
@@ -10,6 +14,8 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -18,6 +24,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
@@ -30,6 +37,7 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 
 class MainActivity : Activity() {
@@ -39,6 +47,11 @@ class MainActivity : Activity() {
     private lateinit var body: LinearLayout
     private lateinit var tabs: LinearLayout
     private lateinit var scroll: ScrollView
+    /** Stays above the tabs while a workout is open: the Start button, then the clock and the rest timer. */
+    private lateinit var bar: LinearLayout
+    private var clock: TextView? = null
+    private var rest: TextView? = null
+    private val ticker = Handler(Looper.getMainLooper())
     private var tab = 0
     private var draft: Draft? = null
     private var justFinished: String? = null
@@ -68,7 +81,8 @@ class MainActivity : Activity() {
         tabs = LinearLayout(this).apply { setPadding(px(8), px(6), px(8), px(6)); setBackgroundColor(card) }
         body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(16), px(12), px(16), px(32)) }
         scroll = ScrollView(this).apply { addView(body); isFillViewport = true }
-        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f)); root.addView(tabs)
+        bar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(px(16), px(6), px(8), px(6)); setBackgroundColor(card) }
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f)); root.addView(bar); root.addView(tabs)
         root.setOnApplyWindowInsetsListener { v, i ->
             val s = i.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime() or WindowInsets.Type.displayCutout())
             v.setPadding(s.left, s.top, s.right, s.bottom)
@@ -79,37 +93,115 @@ class MainActivity : Activity() {
         val lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
         window.insetsController?.setSystemBarsAppearance(if (dark) 0 else lightBars, lightBars)
         onBackInvokedDispatcher.registerOnBackInvokedCallback(0) {
-            when { picking != null -> { picking = null; draw() }; tab != 0 -> { tab = 0; draw() }; else -> finish() }
+            when { picking != null -> { picking = null; dropEmpty(); draw() }; tab != 0 -> { tab = 0; draw() }; else -> finish() }
         }
-        draw()
+        draw(b?.getInt("scroll") ?: 0)
         if (store.unsaved && store.driveUri != null) Drive.sync(this) { refreshSoon() }
     }
-    override fun onSaveInstanceState(o: Bundle) { super.onSaveInstanceState(o); o.putInt("tab", tab) }
+    override fun onSaveInstanceState(o: Bundle) { super.onSaveInstanceState(o); o.putInt("tab", tab); o.putInt("scroll", scroll.scrollY) }
+
+    override fun onResume() {
+        super.onResume()
+        Timers.onScreen = true; Timers.clearNotice(this)
+        Timers.closeIfIdle(this)
+        // It may also have closed while the app was in the background.
+        if (draft != null && !store.hasDraft) { draft = null; picking = null; draw() }
+        everySecond()
+    }
+    override fun onPause() {
+        super.onPause()
+        Timers.onScreen = false; ticker.removeCallbacksAndMessages(null)
+        if (draft != null) Timers.closeLater(this)
+    }
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        val now = System.currentTimeMillis()
+        if (draft != null && now - store.activeAt in 10_000 until Timers.IDLE) store.activeAt = now
+    }
+    private fun everySecond() {
+        if (draft != null && Timers.closeIfIdle(this)) { draft = null; picking = null; draw(); if (store.unsaved && store.driveUri != null) Drive.sync(this) { refreshSoon() } }
+        paintBar()
+        ticker.postDelayed({ everySecond() }, 1000 - System.currentTimeMillis() % 1000)
+    }
 
     private fun refreshSoon() = runOnUiThread { if (!isDestroyed && picking == null && !(tab == 0 && draft != null)) draw(true) }
 
-    private fun draw(keepPlace: Boolean = false) {
-        val y = scroll.scrollY
+    private fun draw(keepPlace: Boolean) = draw(if (keepPlace) scroll.scrollY else 0)
+    private fun draw(y: Int = 0) {
         hideKeyboard(); tabs.removeAllViews(); body.removeAllViews()
         listOf("Workout", "History", "Progress", "Setup").forEachIndexed { i, t ->
             val on = i == tab
             tabs.addView(text(t, 14, if (on) accent else soft, on).apply {
-                gravity = Gravity.CENTER; isSelected = on; background = ripple(Color.TRANSPARENT); tap { picking = null; tab = i; draw() }
+                gravity = Gravity.CENTER; isSelected = on; background = ripple(Color.TRANSPARENT); tap { picking = null; dropEmpty(); tab = i; draw() }
             }, LinearLayout.LayoutParams(0, px(48), 1f))
         }
         val d = draft
         when { picking != null -> picker(); tab == 0 && d != null -> workout(d); tab == 0 -> home(); tab == 1 -> history(); tab == 2 -> progress(); else -> setup() }
-        scroll.post { scroll.scrollTo(0, if (keepPlace) y else 0) }
+        drawBar()
+        scroll.post { scroll.scrollTo(0, y) }
     }
+
+    // --- Clock and rest timer ---
+    private fun drawBar() {
+        bar.removeAllViews(); clock = null; rest = null
+        val d = draft
+        bar.visibility = if (d == null || d.fixed || picking != null) View.GONE else View.VISIBLE
+        if (d == null || d.fixed) return
+        if (!d.started) { bar.addView(button("Start workout", true) { startClock(d); draw(true) }, LinearLayout.LayoutParams(-1, px(56)).apply { marginEnd = px(8) }); return }
+        clock = text("", 20, bold = true).apply { fontFeatureSettings = "tnum"; gravity = Gravity.CENTER_VERTICAL; contentDescription = "Workout clock"; tap { picking = null; tab = 0; draw(true) } }
+        bar.addView(clock, LinearLayout.LayoutParams(0, px(48), 1f))
+        if (store.restEnd > 0) {
+            rest = text("", 16, accent, true).apply { fontFeatureSettings = "tnum"; setPadding(0, 0, px(8), 0) }
+            bar.addView(rest)
+            fun small(s: String, about: String, f: () -> Unit) = bar.addView(link(s) { f() }.apply { gravity = Gravity.CENTER; minWidth = px(48); setPadding(px(6), 0, px(6), 0); contentDescription = about })
+            if (store.restEnd > System.currentTimeMillis()) { small("−30", "30 seconds less rest") { moveRest(-30) }; small("+30", "30 seconds more rest") { moveRest(30) } }
+            small(if (store.restEnd > System.currentTimeMillis()) "Skip" else "OK", "Stop the rest timer") { Timers.stopRest(this); drawBar() }
+        }
+        paintBar()
+    }
+    private var restWasOn = false
+    private fun paintBar() {
+        val now = System.currentTimeMillis(); val d = draft
+        // Not forever, so that a phone left lying with the app open can still go to sleep.
+        if (d != null && d.running && now - store.activeAt < 15 * 60_000) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (d == null || !d.running) return
+        clock?.text = Timers.clock(now - Timers.millis(d.start))
+        val left = store.restEnd - now; val on = left > 0
+        if (on != restWasOn) { restWasOn = on; if (rest != null) { drawBar(); return } }
+        rest?.text = if (on) "Rest ${Timers.clock(left + 999)}" else "Rest over"
+    }
+    private fun moveRest(seconds: Int) {
+        val end = store.restEnd + seconds * 1000L
+        if (end > System.currentTimeMillis()) Timers.rest(this, end) else Timers.stopRest(this)
+        drawBar()
+    }
+    private fun startClock(d: Draft) {
+        d.started = true; d.start = LocalDateTime.now().truncatedTo(ChronoUnit.SECONDS); store.saveDraft(d)
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 3)
+    }
+    /** After a set is ticked or unticked. */
+    private fun ticked(d: Draft, done: Boolean) {
+        if (d.fixed) return
+        if (!done) { Timers.stopRest(this); drawBar(); return }
+        val first = !d.started
+        if (first) startClock(d)
+        d.lastTick = LocalDateTime.now().truncatedTo(ChronoUnit.SECONDS); store.saveDraft(d)
+        val more = d.items.any { i -> i.sets.any { !it.done } }
+        if (store.restSeconds > 0 && more) Timers.rest(this, System.currentTimeMillis() + store.restSeconds * 1000L) else Timers.stopRest(this)
+        if (first) draw(true) else drawBar()
+    }
+    /** Backing out of "Start a different workout" without choosing anything leaves nothing behind. */
+    private fun dropEmpty() { val d = draft; if (d != null && !d.weekly && !d.started && d.items.isEmpty()) { draft = null; store.saveDraft(null) } }
 
     // --- Workout tab, nothing in progress ---
     private fun home() {
         title("Workout")
+        store.closed?.let { closedCard(it) }
         store.workouts.firstOrNull { it.id == justFinished }?.let { w ->
             val box = card()
             box.addView(text("Workout saved", 20, bold = true))
             val n = w.entries.sumOf { it.sets.size }
-            box.addView(text("${plural(n, "set")} across ${plural(w.entries.size, "exercise")}.", 15, soft))
+            box.addView(text("${plural(n, "set")} across ${plural(w.entries.size, "exercise")}${length(w)}.", 15, soft))
             val left = if (w.weekly) store.plan.filter { p -> w.entries.none { it.exercise.equals(p.name, true) } } else emptyList()
             if (left.isNotEmpty()) box.addView(text("Left blank: ${left.joinToString(", ") { it.name }}.", 15, soft))
             driveLine(box)
@@ -118,14 +210,28 @@ class MainActivity : Activity() {
         val box = card()
         box.addView(text("Weekly workout", 20, bold = true))
         for (p in store.plan) {
-            val last = Logic.last(store.workouts, p.name)?.second
+            val last = Logic.last(store.workouts, p.name, true)?.second
             box.addView(text(p.name, 16).apply { setPadding(0, px(10), 0, 0) })
             box.addView(text(range(p) + (last?.let { ", last ${Logic.showSets(it.sets)}" } ?: ""), 14, soft))
         }
-        box.addView(button("Start workout", true) { begin(true) }, wide(16, 56))
-        body.addView(button("Start a different workout", false) { begin(false) }, wide(12))
+        box.addView(button("Open weekly workout", true) { begin(true) }, wide(16, 56))
+        body.addView(button("Open a different workout", false) { begin(false) }, wide(12))
         if (justFinished == null && store.driveUri != null && store.driveError != null) driveLine(card())
     }
+    /** What happened to a workout that was left open. */
+    private fun closedCard(d: Draft) {
+        val box = card(); val w = store.workouts.firstOrNull { it.id == d.id }
+        box.addView(text("Workout closed after 6 hours", 20, bold = true))
+        box.addView(text(if (w == null) "Nothing was ticked, so nothing from ${day(d.start.toLocalDate())} was saved." else "${plural(w.entries.sumOf { it.sets.size }, "set")} saved to ${day(w.start.toLocalDate())}${length(w)}.", 15, soft))
+        val missed = Logic.showUnticked(d)
+        if (missed.isNotEmpty()) box.addView(text("Not ticked, so not saved:\n$missed", 15, soft).apply { setPadding(0, px(6), 0, 0) })
+        box.addView(button("Open it again", false) {
+            if (draft != null) toast("Finish the workout in progress first.")
+            else { d.started = true; draft = d; store.saveDraft(d); store.closed = null; draw() }
+        }, wide(12))
+        box.addView(button("Dismiss", false) { store.closed = null; draw(true) }, wide(8))
+    }
+    private fun length(w: Workout) = w.minutes?.let { ", " + if (it >= 60) "${it / 60} h ${it % 60} min" else "$it min" } ?: ""
     private fun begin(weekly: Boolean) {
         justFinished = null
         draft = Logic.start(store.plan, store.workouts, weekly, LocalDateTime.now()); store.saveDraft(draft)
@@ -141,17 +247,31 @@ class MainActivity : Activity() {
     private fun workout(d: Draft) {
         val saved = store.workouts.any { it.id == d.id }
         title(if (d.weekly) "Weekly workout" else "Other workout")
-        body.addView(text((if (saved) "Editing " else "Started ") + d.start.format(DateTimeFormatter.ofPattern("EEE d MMM, h:mm a", Locale.ENGLISH)), 14, soft).apply { setPadding(px(4), 0, 0, px(4)) })
+        val place = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(px(4), 0, 0, 0) }
+        val at = d.start.format(DateTimeFormatter.ofPattern("EEE d MMM, h:mm a", Locale.ENGLISH))
+        place.addView(text(if (saved) "Editing $at" else if (d.started) "Started $at" else "Not started yet", 14, soft), LinearLayout.LayoutParams(0, -2, 1f))
+        place.addView(link("Change date") { changeDate(d) }.apply { setPadding(px(12), 0, px(4), 0) })
+        body.addView(place)
         val weigh = card().apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         weigh.addView(text("Bodyweight, kg (optional)", 15), LinearLayout.LayoutParams(0, -2, 1f))
         weigh.addView(number(d.bodyweight, true, "Bodyweight in kilograms") { d.bodyweight = it; store.saveDraft(d) }, LinearLayout.LayoutParams(px(96), px(48)))
         for (item in d.items) { val box = card(); exercise(d, item, box) }
         if (d.items.isEmpty()) card().addView(text("Add an exercise to begin.", 16, soft))
         body.addView(button("Add exercise", false) { pickInto() }, wide(12))
-        body.addView(button("Finish workout", true) { finishWorkout(d) }, wide(12, 56))
+        if (d.started) body.addView(button("Finish workout", true) { finishWorkout(d) }, wide(12, 56))
         body.addView(button(if (saved) "Cancel changes" else "Discard workout", false, bad) {
-            confirm(if (saved) "Cancel your changes to this workout?" else "Discard this workout? Nothing in it will be saved.", if (saved) "Cancel changes" else "Discard", "Keep going") { draft = null; store.saveDraft(null); draw() }
+            confirm(if (saved) "Cancel your changes to this workout?" else "Discard this workout? Nothing in it will be saved.", if (saved) "Cancel changes" else "Discard", "Keep going") { draft = null; store.saveDraft(null); Timers.stopRest(this); draw() }
         }, wide(12))
+    }
+    private fun changeDate(d: Draft) {
+        hideKeyboard()
+        DatePickerDialog(this, { _, y, m, day ->
+            TimePickerDialog(this, { _, h, min ->
+                val to = LocalDateTime.of(y, m + 1, day, h, min); val now = LocalDateTime.now()
+                if (to > now) toast("That's in the future, so the date hasn't changed.")
+                else { Logic.move(d, to, now); store.saveDraft(d); if (d.fixed) Timers.stopRest(this); draw(true) }
+            }, d.start.hour, d.start.minute, false).show()
+        }, d.start.year, d.start.monthValue - 1, d.start.dayOfMonth).apply { datePicker.maxDate = System.currentTimeMillis() }.show()
     }
 
     private fun exercise(d: Draft, item: DraftItem, box: LinearLayout) {
@@ -166,7 +286,7 @@ class MainActivity : Activity() {
             if (item.sets.any { it.done }) confirm("Remove ${item.name} from this workout?", "Remove", "Keep") { go() } else go()
         })
         box.addView(head)
-        val last = Logic.last(store.workouts.filter { it.id != d.id && it.start <= d.start }, item.name)
+        val last = Logic.last(store.workouts.filter { it.id != d.id && it.start <= d.start }, item.name, item.planned)
         box.addView(text(listOfNotNull(plan?.let(::range), last?.let { (w, e) -> "${day(w.start.toLocalDate())}: ${Logic.showSets(e.sets)}" }).joinToString("\n").ifEmpty { "First time" }, 14, soft))
         val labels = LinearLayout(this).apply { setPadding(0, px(10), 0, 0) }
         labels.addView(text("Set", 13, soft), LinearLayout.LayoutParams(px(36), -2))
@@ -182,24 +302,29 @@ class MainActivity : Activity() {
             lateinit var weight: EditText; lateinit var reps: EditText
             val tick = TextView(this).apply { gravity = Gravity.CENTER; textSize = 20f; typeface = Typeface.DEFAULT_BOLD }
             fun paint() {
-                weight.setTextColor(if (s.done || s.weightEdited) ink else ghost); reps.setTextColor(if (s.done) ink else ghost)
+                weight.setTextColor(if (s.done || s.weightEdited) ink else ghost); reps.setTextColor(if (s.done || s.repsEdited) ink else ghost)
                 tick.text = "✓"; tick.setTextColor(if (s.done) onAccent else ghost)
                 tick.background = ripple(if (s.done) accent else field)
                 tick.contentDescription = "${item.name} set ${i + 1}, " + if (s.done) "done" else "not done"
             }
+            // Later sets that had the same weight and aren't done yet follow along. They're picked before typing starts,
+            // because a half-typed number can match another set's weight by accident.
+            var following: List<DraftSet>? = null
+            fun followers() = item.sets.drop(i + 1).filter { !it.done && !it.weightEdited && it.weight == s.weight }
             weight = number(s.weight, true, "${item.name} set ${i + 1} weight") { new ->
-                val old = s.weight; s.weight = new; s.weightEdited = true
-                // Later sets that had the same weight and aren't done yet follow along.
-                for (j in i + 1 until item.sets.size) item.sets[j].let { if (!it.done && !it.weightEdited && it.weight == old) { it.weight = new } }
+                val f = following ?: followers().also { following = it }
+                s.weight = new; s.weightEdited = true
+                for (o in f) if (!o.done && !o.weightEdited) o.weight = new
                 rows.forEach { it() }; store.saveDraft(d)
             }
+            weight.setOnFocusChangeListener { _, _ -> following = null }
             reps = number(s.reps, false, "${item.name} set ${i + 1} reps") { new ->
-                s.reps = new; s.done = (new.toIntOrNull() ?: 0) > 0 && (s.done || s.weight.isNotBlank()); rows.forEach { it() }; store.saveDraft(d)
+                s.reps = new; s.repsEdited = true; paint(); store.saveDraft(d)
             }
             rows += { if (weight.text.toString() != s.weight) weight.quietly(s.weight); paint() }
             tick.tap {
-                if (!s.done && (s.reps.toIntOrNull() ?: 0) <= 0) { reps.requestFocus(); getSystemService(InputMethodManager::class.java).showSoftInput(reps, 0); toast("Enter the reps first.") }
-                else { s.done = !s.done; paint(); store.saveDraft(d) }
+                if (!s.done && s.repCount == null) { reps.requestFocus(); getSystemService(InputMethodManager::class.java).showSoftInput(reps, 0); toast("Enter the reps first.") }
+                else { s.done = !s.done; paint(); store.saveDraft(d); hideKeyboard(); ticked(d, s.done) }
             }
             row.addView(weight, cell(px(48))); row.addView(reps, cell(px(48)))
             row.addView(tick, LinearLayout.LayoutParams(px(48), px(48)).apply { marginStart = px(8) })
@@ -214,20 +339,36 @@ class MainActivity : Activity() {
             val at = item.sets.indexOfLast { !it.done }.let { if (it < 0) item.sets.lastIndex else it }
             item.sets.removeAt(at); store.saveDraft(d); hideKeyboard(); exercise(d, item, box)
         })
-        box.addView(foot)
+        val note = EditText(this).apply {
+            setText(item.note); hint = "Seat position, grip, how it felt"; textSize = 15f; setTextColor(ink); setHintTextColor(ghost); background = round(field); setPadding(px(12), px(10), px(12), px(10))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES; isSingleLine = true; setHorizontallyScrolling(false); maxLines = 4; minHeight = px(48)
+            tooltipText = "${item.name} note"; isSaveEnabled = false; visibility = if (item.note.isBlank()) View.GONE else View.VISIBLE
+            watch { item.note = it; item.noteEdited = true; store.saveDraft(d) }
+        }
+        if (item.note.isBlank()) foot.addView(link("Add note") {}.apply { setOnClickListener { visibility = View.GONE; note.visibility = View.VISIBLE; note.requestFocus(); getSystemService(InputMethodManager::class.java).showSoftInput(note, 0) } })
+        box.addView(foot); box.addView(note, LinearLayout.LayoutParams(-1, -2))
     }
 
     private fun finishWorkout(d: Draft) {
-        val unclear = Logic.unclear(d)
-        if (unclear.isNotEmpty()) {
-            AlertDialog.Builder(this).setTitle("Some sets aren't ticked").setMessage("You changed a weight for ${unclear.joinToString(", ")} without ticking the set, so it won't be saved.")
-                .setPositiveButton("Finish anyway") { _, _ -> finishNow(d) }.setNegativeButton("Go back", null).show()
-        } else finishNow(d)
+        val empty = Logic.noReps(d)
+        if (empty.isNotEmpty()) {
+            AlertDialog.Builder(this).setTitle("A ticked set has no reps").setMessage("Enter the reps or untick it: ${empty.joinToString(", ")}.").setPositiveButton("Go back", null).show()
+            return
+        }
+        val sets = Logic.showUnticked(d); val notes = Logic.strayNotes(d)
+        if (sets.isEmpty() && notes.isEmpty()) { finishNow(d); return }
+        val about = listOfNotNull(
+            if (sets.isEmpty()) null else "These sets won't be saved unless you tick them:\n\n$sets",
+            if (notes.isEmpty()) null else "These notes won't be saved, because nothing is ticked for the lift: ${notes.joinToString(", ")}.")
+        val ask = AlertDialog.Builder(this).setTitle(if (sets.isEmpty()) "Some notes won't be saved" else "Some sets aren't ticked").setMessage(about.joinToString("\n\n"))
+            .setNegativeButton("Finish without them") { _, _ -> finishNow(d) }.setNeutralButton("Go back", null)
+        if (sets.isNotEmpty()) ask.setPositiveButton("Tick them and finish") { _, _ -> Logic.unticked(d).forEach { (i, at) -> at.forEach { i.sets[it].done = true } }; finishNow(d) }
+        ask.show()
     }
     private fun finishNow(d: Draft) {
-        val w = Logic.finish(d)
+        val w = Logic.finish(d, LocalDateTime.now())
         if (w == null) { toast("Nothing is ticked yet, so there's nothing to save."); return }
-        store.save(w); store.saveDraft(null); draft = null; justFinished = w.id; draw()
+        store.save(w); store.saveDraft(null); Timers.stopRest(this); draft = null; justFinished = w.id; draw()
         if (store.driveUri != null) Drive.sync(this) { refreshSoon() }
     }
 
@@ -237,7 +378,7 @@ class MainActivity : Activity() {
             val d = draft
             if (d != null) {
                 if (d.items.any { it.name.equals(name, true) }) toast("$name is already in this workout.")
-                else { d.items += DraftItem(name, false, Logic.prefill(store.workouts, name, Logic.EXTRA_SETS)); store.saveDraft(d) }
+                else { d.items += Logic.prefill(store.workouts, name, Logic.EXTRA_SETS, false); store.saveDraft(d) }
             }
         }
         draw()
@@ -280,9 +421,10 @@ class MainActivity : Activity() {
         for (w in store.workouts.sortedByDescending { it.start }) {
             val box = card()
             box.addView(text(day(w.start.toLocalDate()), 18, bold = true))
-            box.addView(text((if (w.weekly) "Weekly workout" else "Other workout") + (w.bodyweight?.let { ", bodyweight ${showNumber(it)} kg" } ?: ""), 14, soft))
+            box.addView(text((if (w.weekly) "Weekly workout" else "Other workout") + length(w) + (w.bodyweight?.let { ", bodyweight ${showNumber(it)} kg" } ?: ""), 14, soft))
             for (e in w.entries) {
                 box.addView(text(e.exercise, 16).apply { setPadding(0, px(8), 0, 0) }); box.addView(text(Logic.showSets(e.sets), 14, soft))
+                if (e.note.isNotEmpty()) box.addView(text("“${e.note}”", 14, soft))
             }
             val foot = LinearLayout(this).apply { setPadding(0, px(6), 0, 0) }
             foot.addView(link("Edit") { reopen(w) })
@@ -300,26 +442,29 @@ class MainActivity : Activity() {
         val weights = all.mapNotNull { w -> w.bodyweight?.let { Point(w.start.toLocalDate(), it, "") } }
         val lifts = LinkedHashMap<String, MutableList<Point>>()
         store.plan.forEach { lifts[it.name] = mutableListOf() }
-        for (w in all) for (e in w.entries) Logic.strength(e)?.let { v -> lifts.getOrPut(e.exercise) { mutableListOf() } += Point(w.start.toLocalDate(), v, Logic.showSets(e.sets)) }
+        // Lifts never done with a weight are charted by reps instead.
+        val byReps = all.flatMap { it.entries }.groupBy { it.exercise }.filterValues { es -> es.all { Logic.strength(it) == null } }.keys
+        for (w in all) for (e in w.entries) (if (e.exercise in byReps) e.sets.maxOf { it.reps }.toDouble() else Logic.strength(e))?.let { v -> lifts.getOrPut(e.exercise) { mutableListOf() } += Point(w.start.toLocalDate(), v, Logic.showSets(e.sets)) }
         val shown = lifts.filter { it.value.isNotEmpty() }
-        if (shown.isEmpty()) { card().addView(text("Charts start after your first saved workout, and show a trend from the second.", 16, soft)); return }
-        body.addView(text("Each lift shows its estimated one-rep max from your best set that day, so more reps at the same weight counts as progress. Tap a chart to see a day's sets.", 14, soft).apply { setPadding(px(4), 0, px(4), px(4)) })
+        if (shown.isEmpty() && weights.isEmpty()) { card().addView(text("Charts start after your first saved workout, and show a trend from the second.", 16, soft)); return }
+        body.addView(text("Each lift shows its estimated one-rep max from your best set that day, so more reps at the same weight counts as progress. Lifts without a weight show your best set's reps. Tap a chart to see a day's sets.", 14, soft).apply { setPadding(px(4), 0, px(4), px(4)) })
         val dates = (shown.values.flatten() + weights).map { it.date }
         val from = dates.min(); val to = dates.max()
-        for ((name, points) in shown) chart(name, points, from, to)
+        for ((name, points) in shown) chart(name, points, from, to, name in byReps)
         if (weights.isNotEmpty()) chart("Bodyweight", weights, from, to)
     }
-    private fun chart(name: String, points: List<Point>, from: LocalDate, to: LocalDate) {
+    private fun chart(name: String, points: List<Point>, from: LocalDate, to: LocalDate, reps: Boolean = false) {
         val box = card()
         box.addView(text(name, 17, bold = true))
         val read = text("", 14, soft)
+        fun amount(v: Double) = if (reps) "${v.toInt()}" else "%.1f".format(v)
         fun say(p: Point) {
             val change = p.value - points.first().value
-            read.text = "${day(p.date)}: ${"%.1f".format(p.value)} kg" + (if (p !== points.first()) ", ${if (change >= 0.05) "up %.1f".format(change) else if (change <= -0.05) "down %.1f".format(-change) else "level"} since ${day(points.first().date)}" else "") + (if (p.about.isEmpty()) "" else "\n${p.about}")
+            read.text = "${day(p.date)}: ${if (reps) plural(p.value.toInt(), "rep") else "%.1f kg".format(p.value)}" + (if (p !== points.first()) ", ${if (change >= 0.05) "up ${amount(change)}" else if (change <= -0.05) "down ${amount(-change)}" else "level"} since ${day(points.first().date)}" else "") + (if (p.about.isEmpty()) "" else "\n${p.about}")
         }
         say(points.last()); box.addView(read)
         if (points.size < 2) { box.addView(text("One session so far.", 14, soft)); return }
-        box.addView(LineChart(this, points, from, to, accent, card, soft, c("#E1E4EC", "#323744")) { say(it) }.apply {
+        box.addView(LineChart(this, points, from, to, accent, card, soft, c("#E1E4EC", "#323744"), if (reps) 2.0 else 2.5) { say(it) }.apply {
             contentDescription = "$name chart, ${points.size} sessions. The History tab lists every value."
         }, LinearLayout.LayoutParams(-1, px(150)).apply { topMargin = px(10) })
     }
@@ -341,6 +486,15 @@ class MainActivity : Activity() {
                 AlertDialog.Builder(this).setTitle("Choose a different file").setPositiveButton("Create new") { _, _ -> pickFile(false) }.setNegativeButton("Use existing") { _, _ -> pickFile(true) }.setNeutralButton("Cancel", null).show()
             }, wide(8))
         }
+        val timer = card()
+        timer.addView(text("Rest timer", 18, bold = true))
+        timer.addView(text("Starts each time you tick a set, and buzzes when it's over.", 14, soft))
+        val line = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(0, px(10), 0, 0) }
+        val length = text("", 18, bold = true).apply { gravity = Gravity.CENTER }
+        fun show() { length.text = if (store.restSeconds == 0) "Off" else Timers.clock(store.restSeconds * 1000L) }
+        fun step(by: Int, about: String) = button(if (by < 0) "−15 s" else "+15 s", false) { store.restSeconds = (store.restSeconds + by).coerceIn(0, 600); show() }.apply { contentDescription = about }
+        line.addView(step(-15, "Shorter rest"), LinearLayout.LayoutParams(px(88), px(48))); line.addView(length, LinearLayout.LayoutParams(0, -2, 1f)); line.addView(step(15, "Longer rest"), LinearLayout.LayoutParams(px(88), px(48)))
+        show(); timer.addView(line)
         val lifts = card()
         lifts.addView(text("Weekly workout", 18, bold = true))
         lifts.addView(text("Tap a lift to change its sets and reps, move it or swap it. A workout already in progress keeps its lifts.", 14, soft))

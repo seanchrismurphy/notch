@@ -1,5 +1,6 @@
 package app.notch
 
+import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -19,6 +20,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowAlertDialog
 import org.robolectric.shadows.ShadowLooper
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -43,7 +45,7 @@ class AppTest {
     private fun has(s: String) = views().any { it is TextView && it.text.contains(s) }
     private fun tap(s: String, n: Int = 0) { views().filter { it is TextView && it !is EditText && it.text.toString() == s && it.isClickable }[n].performClick(); ShadowLooper.idleMainLooper() }
     private fun box(label: String) = views().first { it is EditText && it.tooltipText == label } as EditText
-    private fun tick(label: String) { views().first { it.contentDescription?.startsWith(label) == true }.performClick() }
+    private fun tick(label: String) { views().first { it.contentDescription?.startsWith(label) == true }.performClick(); ShadowLooper.idleMainLooper() }
     private fun shot(name: String) {
         val v = (a.get().findViewById<ViewGroup>(android.R.id.content)).getChildAt(0)
         val w = v.width; val h = views(v).filterIsInstance<android.widget.ScrollView>().first().getChildAt(0).let { u -> u.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), 0); u.measuredHeight } + 130
@@ -59,11 +61,13 @@ class AppTest {
     }
 
     @Test fun `a first workout from start to finish`() {
-        launch(); shot("home-first"); tap("Start workout")
+        launch(); shot("home-first"); tap("Open weekly workout")
         box("Back squat set 1 weight").setText("60")
         assertEquals("60", box("Back squat set 3 weight").text.toString())
         assertFalse(store.loadDraft()!!.items[0].sets[0].done)
         box("Back squat set 1 reps").setText("8")
+        assertFalse(store.loadDraft()!!.items[0].sets[0].done); assertFalse(store.loadDraft()!!.started); shot("not-started")
+        tap("Start workout"); assertTrue(store.loadDraft()!!.started); tick("Back squat set 1")
         assertTrue(store.loadDraft()!!.items[0].sets[0].done)
         // Closing the app part way through loses nothing.
         a.pause().stop().destroy(); fresh(); launch()
@@ -80,21 +84,79 @@ class AppTest {
     }
 
     @Test fun `extras can be added and leave alone the next weekly workout`() {
-        history(2); launch(); tap("Start workout"); tick("Back squat set 1"); tap("Add exercise")
+        history(2); launch(); tap("Open weekly workout"); tick("Back squat set 1"); tap("Add exercise")
         val search = views().filterIsInstance<EditText>().single()
         search.setText("face pull"); shot("search"); search.setText("zercher thing"); tap("Add “Zercher thing” as a new exercise")
-        box("Zercher thing set 1 weight").setText("30"); box("Zercher thing set 1 reps").setText("10"); tap("Finish workout")
+        box("Zercher thing set 1 weight").setText("30"); box("Zercher thing set 1 reps").setText("10"); tick("Zercher thing set 1"); tap("Finish workout"); dialog(AlertDialog.BUTTON_NEGATIVE)
         assertEquals(listOf("Back squat", "Zercher thing"), store.workouts.last().entries.map { it.exercise })
-        tap("Start workout"); assertEquals(Logic.defaultPlan.map { it.name }, store.loadDraft()!!.items.map { it.name })
+        tap("Open weekly workout"); assertEquals(Logic.defaultPlan.map { it.name }, store.loadDraft()!!.items.map { it.name })
         assertEquals("12", store.loadDraft()!!.items[5].sets[0].weight)
     }
 
+    private fun dialog(which: Int) { (ShadowAlertDialog.getLatestDialog() as AlertDialog).getButton(which).performClick(); ShadowLooper.idleMainLooper() }
+    private fun add(name: String) { tap("Add exercise"); views().filterIsInstance<EditText>().single().setText(name); (views().first { it is TextView && it !is EditText && it.text.toString() == name }.parent as View).performClick(); ShadowLooper.idleMainLooper() }
+    private fun type(label: String, s: String) { val b = box(label); for (i in 1..s.length) b.setText(s.take(i)) }
+
+    @Test fun `finish asks about pull-ups that were typed but not ticked`() {
+        launch(); tap("Open weekly workout"); tap("Start workout"); add("Pullups"); for (i in 1..3) type("Pullups set $i reps", "8")
+        tap("Finish workout"); assertTrue(store.workouts.isEmpty()); dialog(AlertDialog.BUTTON_POSITIVE)
+        assertEquals(listOf(Entry("Pullups", List(3) { LoggedSet(null, 8) })), store.workouts.single().entries)
+        tap("Progress"); assertTrue(has("8 reps"))
+    }
+    @Test fun `typing a weight doesn't pick up another set on the way`() {
+        store.save(Workout("x", LocalDateTime.now().minusDays(7), true, null, listOf(Entry("Back squat", listOf(LoggedSet(24.0, 8), LoggedSet(22.0, 8), LoggedSet(24.0, 8))))))
+        launch(); tap("Open weekly workout"); type("Back squat set 1 weight", "22.5")
+        assertEquals(listOf("22.5", "22", "22.5"), store.loadDraft()!!.items[0].sets.map { it.weight })
+    }
+    @Test fun `ticking starts the clock and the rest timer, and keeps the screen on`() {
+        history(2); launch(); tap("Open weekly workout"); tick("Back squat set 1"); ShadowLooper.idleMainLooper()
+        assertTrue(store.loadDraft()!!.running); assertTrue(store.restEnd > System.currentTimeMillis() + 110_000); assertTrue(has("Rest 2:00") || has("Rest 1:5")); shot("rest")
+        assertTrue(a.get().window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0)
+        val alarm = shadowOf(app.getSystemService(android.app.AlarmManager::class.java)).scheduledAlarms.single(); assertEquals(store.restEnd, alarm.triggerAtMs)
+        Timers.restOver(app); assertTrue(shadowOf(app.getSystemService(android.os.VibratorManager::class.java).defaultVibrator).isVibrating)
+        tap("+30"); assertTrue(store.restEnd > System.currentTimeMillis() + 140_000)
+        tap("Skip"); assertEquals(0L, store.restEnd); assertFalse(has("Rest "))
+        shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS); tick("Back squat set 2"); a.pause(); Timers.restOver(app)
+        assertEquals(1, shadowOf(app.getSystemService(android.app.NotificationManager::class.java)).size())
+        a.resume(); assertEquals(0, shadowOf(app.getSystemService(android.app.NotificationManager::class.java)).size())
+    }
+    private fun leave(tickOne: Boolean) {
+        launch(); tap("Open weekly workout"); tap("Start workout"); type("Back squat set 1 weight", "60"); type("Back squat set 1 reps", "8"); type("Back squat set 2 reps", "7")
+        if (tickOne) tick("Back squat set 1")
+        a.pause()
+        val d = store.loadDraft()!!; d.start = d.start.minusDays(2); d.lastTick = d.lastTick?.minusDays(2)?.plusMinutes(40); store.saveDraft(d)
+        store.activeAt = System.currentTimeMillis() - Timers.IDLE + 60_000
+    }
+    @Test fun `a forgotten workout closes after six hours and saves to the day it started`() {
+        leave(true); assertFalse(Timers.closeIfIdle(app))
+        val alarm = shadowOf(app.getSystemService(android.app.AlarmManager::class.java)).scheduledAlarms; assertTrue(alarm.isNotEmpty())
+        store.activeAt -= 120_000; Timers.receive(app, "app.notch.CLOSE")
+        val w = store.workouts.single(); assertEquals(java.time.LocalDate.now().minusDays(2), w.start.toLocalDate()); assertEquals(40, w.minutes)
+        a.resume(); ShadowLooper.idleMainLooper(); assertTrue(has("Workout closed after 6 hours")); assertTrue(has("Back squat: 60 kg × 7")); shot("closed")
+        tap("Open it again"); assertEquals("7", box("Back squat set 2 reps").text.toString()); tick("Back squat set 2"); tap("Finish workout")
+        assertEquals(2, store.workouts.single().entries[0].sets.size); assertEquals(40, store.workouts.single().minutes); assertNull(store.closed)
+    }
+    @Test fun `a forgotten workout with nothing ticked isn't lost`() {
+        leave(false); store.activeAt -= 120_000; a.destroy(); fresh(); launch()
+        assertTrue(store.workouts.isEmpty()); assertTrue(has("Nothing was ticked")); tap("Open it again"); assertEquals("8", box("Back squat set 1 reps").text.toString())
+    }
+    @Test fun `notes are saved and come back next time`() {
+        history(1); launch(); tap("Open weekly workout"); tap("Add note"); box("Back squat note").setText("Rack at 12"); tick("Back squat set 1"); tick("Back squat set 2"); tick("Back squat set 3"); shot("note"); tap("Finish workout")
+        assertEquals("Rack at 12", store.workouts.last().entries[0].note); fresh(); assertEquals("Rack at 12", store.workouts.last().entries[0].note)
+        tap("Open weekly workout"); assertEquals("Rack at 12", box("Back squat note").text.toString())
+    }
+    @Test fun `turning the phone keeps the place, and backing out leaves nothing open`() {
+        launch(); tap("Open weekly workout"); val s = views().filterIsInstance<android.widget.ScrollView>().first(); s.scrollTo(0, 900)
+        a.recreate(); ShadowLooper.idleMainLooper(); assertEquals(900, views().filterIsInstance<android.widget.ScrollView>().first().scrollY)
+        tap("Discard workout"); dialog(AlertDialog.BUTTON_POSITIVE); tap("Open a different workout"); assertNotNull(store.loadDraft()); tap("Workout"); assertNull(store.loadDraft()); assertTrue(has("Open weekly workout"))
+    }
+
     @Test fun `every screen draws`() {
-        history(14); launch(); shot("home"); tap("Start workout"); tick("Back squat set 1"); tick("Back squat set 2"); shot("workout")
+        history(14); launch(); shot("home"); tap("Open weekly workout"); tick("Back squat set 1"); tick("Back squat set 2"); shot("workout")
         for (t in listOf("History", "Progress", "Setup")) { tap(t); shot(t.lowercase()) }
     }
     @Test @Config(qualifiers = "w400dp-h860dp-night-xhdpi") fun `every screen draws at night`() {
-        history(6); launch(); tap("Start workout"); tick("Back squat set 1"); shot("workout-night"); tap("Progress"); shot("progress-night")
+        history(6); launch(); tap("Open weekly workout"); tick("Back squat set 1"); shot("workout-night"); tap("Progress"); shot("progress-night")
     }
 
     @Test fun `every plan lift is in the library once`() {

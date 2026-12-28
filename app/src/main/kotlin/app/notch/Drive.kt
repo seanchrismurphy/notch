@@ -59,7 +59,7 @@ object Drive {
         background { if (!push(app)) retryLater(app); then() }
     }
 
-    private fun retryLater(c: Context) {
+    fun retryLater(c: Context) {
         c.getSystemService(JobScheduler::class.java).schedule(JobInfo.Builder(1, ComponentName(c, DriveRetryJob::class.java))
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setMinimumLatency(60_000).setBackoffCriteria(10 * 60_000, JobInfo.BACKOFF_POLICY_EXPONENTIAL).build())
     }

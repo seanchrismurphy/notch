@@ -1,6 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- Only so that a failed Drive save can be retried when the phone is back online. The app itself makes no web requests. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- The rest timer: buzzes on time, and shows a notification if you're in another app. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <application
         android:allowBackup="true"
         android:icon="@mipmap/icon"
@@ -15,6 +19,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <receiver
+            android:name=".TimerReceiver"
+            android:exported="false" />
         <service
             android:name=".DriveRetryJob"
             android:exported="false"
