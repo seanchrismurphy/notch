@@ -10,8 +10,8 @@ android {
         applicationId = "app.notch"
         minSdk = 34
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.2.2"
+        versionCode = 5
+        versionName = "0.2.3"
     }
     // Updates only install over the old version if they are signed with the same key. The key is not in the repository.
     val key = rootProject.file("signing.keystore")
